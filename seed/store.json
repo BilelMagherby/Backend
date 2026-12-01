@@ -1,0 +1,12 @@
+{
+  "auth": {
+    "adminPin": {
+      "salt": "02f79584bf7a46368a3151fef569e96d",
+      "hash": "cd6ab614fb5022610a5d9e0238667154189de84707f494dc3a5612820335a4d99ccac2277de48978c96fce3084b8fc3dca3ea364fa481404013eff833f5f4554"
+    },
+    "adminPinLookup": null,
+    "users": []
+  },
+  "documents": {},
+  "uploads": {}
+}
