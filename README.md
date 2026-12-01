@@ -70,7 +70,7 @@ Copy `.env.example` to `.env` to configure the service. Important options:
 | `MAILS_PUBSUB_AUDIENCE` | unset | Optional exact audience expected in Pub/Sub OIDC tokens |
 | `MAILS_PUBSUB_SERVICE_ACCOUNT` | unset | Optional service account email used to authenticate Pub/Sub push |
 
-The server stores PINs as salted scrypt hashes. Session cookies are HttpOnly; trusted cross-origin frontend requests use `SameSite=None; Secure`, with bearer-session authorization as a fallback. In-memory sessions are cleared when the backend restarts. Login attempts are rate limited. Uploaded files are limited to 100 MB each.
+The server stores PINs as salted scrypt hashes. Session cookies are HttpOnly; trusted cross-origin frontend requests use `SameSite=None; Secure`, with bearer-session authorization as a fallback. The frontend keeps the bearer token in local storage when “Remember this device” is selected, or session storage otherwise, so authentication can fall back to the bearer token when browsers block cross-origin cookies. Signing out clears both stored tokens. In-memory sessions are cleared when the backend restarts. Login attempts are rate limited. Uploaded files are limited to 100 MB each.
 
 ## Gmail Mails
 
