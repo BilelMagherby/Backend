@@ -94,7 +94,7 @@ The dashboard shows the latest messages and unread count from the signed-in user
 
 ## Production notes
 
-Without `DATABASE_URL`, this SQLite-backed service is intended for a single Node.js instance with persistent disk. Run it behind HTTPS and a reverse proxy; do not expose the development server directly to the internet. Configure persistent backups and restrict filesystem access to the service account. In Vercel mode, keep the Postgres database and Blob store private, enable backups, and configure their access in Vercel. Gmail OAuth state and login sessions are stored in Postgres so they work across serverless instances.
+Without `DATABASE_URL`, this SQLite-backed service is intended for a single Node.js instance with persistent disk. Run it behind HTTPS and a reverse proxy; do not expose the development server directly to the internet. Configure persistent backups and restrict filesystem access to the service account. In Vercel mode, keep the Postgres database and Blob store private, enable backups, and configure their access in Vercel. Gmail OAuth state and login sessions are stored in Postgres so they work across serverless instances. In production, a failed Postgres connection is reset and retried once during connection setup; the service returns an error instead of silently switching to temporary SQLite, preventing data from being split across stores.
 
 The admin-only Activity Log records sign-ins, data changes, file operations, user changes, and ClickUp syncs without storing submitted field contents. It does not record reads, unsaved form drafts, or temporary UI messages. The complete records themselves are stored separately in the SQLite application state.
 

@@ -76,11 +76,41 @@ let clickupCache
 let clickupCachedAt = 0
 let clickupPending
 
+function isPostgresAvailabilityError(error) {
+  return /quota|limit|connect|closed|socket|timeout|econn|ehost/i.test(`${error?.code || ''} ${error?.message || ''}`)
+}
+
+function canFallbackToSqlite() {
+  return !process.env.VERCEL && process.env.NODE_ENV !== 'production'
+}
+
+function resetPostgresClient() {
+  const client = postgresClient
+  postgresClient = null
+  databaseReady = null
+  if (client) {
+    void client.end({ timeout: 1 }).catch((error) => {
+      console.warn('[taskflow-api] Could not close the failed Postgres client:', error.message)
+    })
+  }
+}
+
+function recoverPostgresFailure(error, context) {
+  resetPostgresClient()
+  if (canFallbackToSqlite()) {
+    console.error(`${context} Falling back to local SQLite:`, error.message)
+    delete process.env.DATABASE_URL
+    return true
+  }
+  error.status = error.status || 503
+  return false
+}
+
 function emptyStore() {
   return { auth: { adminPin: null, users: [] }, documents: {}, uploads: {} }
 }
 
-async function openDatabase() {
+async function openDatabase(retriedConnection = false) {
   if (process.env.VERCEL && !process.env.DATABASE_URL) {
     console.warn('[taskflow-api] Running on Vercel without DATABASE_URL; using SQLite in /tmp.')
   }
@@ -130,11 +160,14 @@ async function openDatabase() {
           `
           return postgresClient
         } catch (error) {
-          console.error('[taskflow-api] Postgres unavailable (quota/connection). Falling back to SQLite:', error.message)
-          postgresClient = null
-          delete process.env.DATABASE_URL
-          databaseReady = null
-          return openDatabase()
+          const canFallback = recoverPostgresFailure(
+            error,
+            '[taskflow-api] Postgres unavailable (quota/connection).'
+          )
+          if (canFallback) return openDatabase()
+          if (!retriedConnection && isPostgresAvailabilityError(error)) return openDatabase(true)
+          if (retriedConnection) error.postgresConnectionRetried = true
+          throw error
         }
       })()
     }
@@ -233,20 +266,17 @@ function parseStoreJson(value) {
   return store
 }
 
-async function readStore() {
-  const db = await openDatabase()
+async function readStore(retriedConnection = false) {
   let row
   try {
+    const db = await openDatabase()
     row = process.env.DATABASE_URL
       ? (await db`SELECT store_json FROM app_state WHERE id = 1`)[0]
       : db.prepare('SELECT store_json FROM app_state WHERE id = 1').get()
   } catch (error) {
-    if (process.env.DATABASE_URL && /quota|limit|connection/i.test(error.message)) {
-      console.error('[taskflow-api] Postgres quota exceeded on read. Falling back to SQLite:', error.message)
-      postgresClient = null
-      delete process.env.DATABASE_URL
-      databaseReady = null
-      return readStore()
+    if (process.env.DATABASE_URL && isPostgresAvailabilityError(error)) {
+      if (recoverPostgresFailure(error, '[taskflow-api] Postgres unavailable on read.')) return readStore()
+      if (!retriedConnection && !error.postgresConnectionRetried) return readStore(true)
     }
     throw error
   }
@@ -293,12 +323,10 @@ function updateStore(update, audit) {
           return result
         })
       } catch (error) {
-        if (/quota|limit|connection/i.test(error.message)) {
-          console.error('[taskflow-api] Postgres quota exceeded on write. Falling back to SQLite:', error.message)
-          postgresClient = null
-          delete process.env.DATABASE_URL
-          databaseReady = null
-          return updateStore(update, audit)
+        if (isPostgresAvailabilityError(error)) {
+          if (recoverPostgresFailure(error, '[taskflow-api] Postgres unavailable on write.')) {
+            return updateStore(update, audit)
+          }
         }
         throw error
       }
@@ -429,11 +457,11 @@ async function sessionUser(req) {
       }
       return null
     } catch (err) {
-      if (/quota|limit|connection/i.test(err.message)) {
-        console.error('[taskflow-api] Postgres quota exceeded in sessionUser – falling back to signed-token mode:', err.message)
-        postgresClient = null
-        delete process.env.DATABASE_URL
-        databaseReady = null
+      if (isPostgresAvailabilityError(err)) {
+        recoverPostgresFailure(
+          err,
+          '[taskflow-api] Postgres unavailable in sessionUser; falling back to signed-token mode.'
+        )
       } else {
         throw err
       }
@@ -535,11 +563,8 @@ async function taskflowSession(user, remember) {
         ON CONFLICT (session_id) DO NOTHING
       `
     } catch (err) {
-      if (/quota|limit|connection/i.test(err.message)) {
-        console.warn('[taskflow-api] Postgres unavailable in taskflowSession; using signed token fallback.')
-        postgresClient = null
-        delete process.env.DATABASE_URL
-        databaseReady = null
+      if (isPostgresAvailabilityError(err)) {
+        recoverPostgresFailure(err, '[taskflow-api] Postgres unavailable in taskflowSession; using signed token fallback.')
       } else {
         console.error('[taskflow-api] Session persist error (non-fatal):', err.message)
       }
@@ -555,11 +580,8 @@ async function deleteSession(token) {
       const db = await openDatabase()
       await db`DELETE FROM auth_sessions WHERE session_id = ${token}`
     } catch (err) {
-      if (/quota|limit|connection/i.test(err.message)) {
-        console.error('[taskflow-api] Postgres quota exceeded in deleteSession:', err.message)
-        postgresClient = null
-        delete process.env.DATABASE_URL
-        databaseReady = null
+      if (isPostgresAvailabilityError(err)) {
+        recoverPostgresFailure(err, '[taskflow-api] Postgres unavailable in deleteSession.')
       }
     }
   }
@@ -586,14 +608,10 @@ async function tooManyAttempts(key) {
       `
       return attempt.attempt_count > 10
     } catch (err) {
-      if (/quota|limit|connection/i.test(err.message)) {
-        console.error('[taskflow-api] Postgres quota exceeded in tooManyAttempts. Falling back to memory:', err.message)
-        postgresClient = null
-        delete process.env.DATABASE_URL
-        databaseReady = null
+      if (!isPostgresAvailabilityError(err)) throw err
+      if (recoverPostgresFailure(err, '[taskflow-api] Postgres unavailable in tooManyAttempts. Falling back to memory.')) {
         return tooManyAttempts(key)
       }
-      throw err
     }
   }
   const existing = loginAttempts.get(key) || { count: 0, resetAt: now + 15 * 60 * 1000 }
@@ -1540,17 +1558,18 @@ async function handleRequest(req, res) {
               LIMIT ?
             `).all(limit)
       } catch (err) {
-        if (process.env.DATABASE_URL && /quota|limit|connection/i.test(err.message)) {
-          postgresClient = null
-          delete process.env.DATABASE_URL
-          databaseReady = null
-          const db = await openDatabase()
-          events = db.prepare(`
-            SELECT id, created_at, actor_id, actor_name, action, collection, document_id, details_json
-            FROM audit_events
-            ORDER BY id DESC
-            LIMIT ?
-          `).all(limit)
+        if (process.env.DATABASE_URL && isPostgresAvailabilityError(err)) {
+          if (recoverPostgresFailure(err, '[taskflow-api] Postgres unavailable in audit lookup.')) {
+            const db = await openDatabase()
+            events = db.prepare(`
+              SELECT id, created_at, actor_id, actor_name, action, collection, document_id, details_json
+              FROM audit_events
+              ORDER BY id DESC
+              LIMIT ?
+            `).all(limit)
+          } else {
+            throw err
+          }
         } else {
           throw err
         }
